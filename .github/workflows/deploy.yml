@@ -35,10 +35,9 @@ jobs:
             echo "Docker Compose file not found!"
             exit 1
           fi
-
           echo "Compose file found"
 
-      # 3. Configure SSH
+      # 3. Configure SSH and normalize EC2 secrets
       - name: Configure SSH
         env:
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
@@ -47,37 +46,56 @@ jobs:
 
           mkdir -p ~/.ssh
 
-          HOST="$(echo "$EC2_HOST" | tr -d '\r\n' | xargs)"
-          USER="$(echo "$EC2_USER" | tr -d '\r\n' | xargs)"
+          HOST="$(printf '%s' "$EC2_HOST" | tr -d '\r\n' | xargs)"
+          USER="$(printf '%s' "$EC2_USER" | tr -d '\r\n' | xargs)"
 
           if [ -z "$HOST" ] || [ -z "$USER" ] || [ -z "$EC2_SSH_KEY" ]; then
-            echo "Missing EC2 secrets"
+            echo "ERROR: Missing EC2 secrets"
             exit 1
           fi
 
           if ! [[ "$HOST" =~ ^[a-zA-Z0-9.-]+$ ]]; then
-            echo "Invalid EC2_HOST"
+            echo "ERROR: Invalid EC2_HOST secret"
             exit 1
           fi
 
+          if ! [[ "$USER" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "ERROR: Invalid EC2_USER secret"
+            exit 1
+          fi
+
+          # Save cleaned values for all following steps
+          echo "EC2_HOST=$HOST" >> "$GITHUB_ENV"
+          echo "EC2_USER=$USER" >> "$GITHUB_ENV"
+
+          # Configure private key
           printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
           chmod 600 ~/.ssh/ec2_key
 
+          # Add EC2 host to known hosts
           ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts
 
-          echo "SSH configured"
+          echo "SSH configuration completed"
 
-      # 4. Test EC2 connection
+      # 4. Test SSH connection
       - name: Test EC2 connection
         run: |
+          set -e
+
+          echo "Connecting to EC2..."
+
           ssh -i ~/.ssh/ec2_key \
             -o BatchMode=yes \
+            -o ConnectTimeout=20 \
+            -o StrictHostKeyChecking=yes \
             "$EC2_USER@$EC2_HOST" \
             "echo 'EC2 connection successful'"
 
       # 5. Copy application to EC2
       - name: Copy project to EC2
         run: |
+          set -e
+
           ssh -i ~/.ssh/ec2_key \
             "$EC2_USER@$EC2_HOST" \
             "mkdir -p '$DEPLOY_PATH'"
@@ -87,10 +105,10 @@ jobs:
             --exclude='node_modules' \
             --exclude='.env' \
             --exclude='venv' \
-            -e "ssh -i ~/.ssh/ec2_key" \
+            -e "ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes" \
             ./ "$EC2_USER@$EC2_HOST:$DEPLOY_PATH/"
 
-      # 6. Create database environment file
+      # 6. Configure PostgreSQL password
       - name: Configure PostgreSQL password
         env:
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
@@ -102,16 +120,23 @@ jobs:
             exit 1
           fi
 
+          if [[ "$POSTGRES_PASSWORD" == *$'\n'* || "$POSTGRES_PASSWORD" == *$'\r'* ]]; then
+            echo "ERROR: Password must not contain newline characters"
+            exit 1
+          fi
+
           printf 'POSTGRES_PASSWORD=%s\n' "$POSTGRES_PASSWORD" |
             ssh -i ~/.ssh/ec2_key \
             "$EC2_USER@$EC2_HOST" \
             "umask 077; cat > '$DEPLOY_PATH/.env'"
 
-          echo "Database environment configured"
+          echo "PostgreSQL environment configured"
 
-      # 7. Build and deploy Docker Compose
+      # 7. Build and deploy application
       - name: Deploy on EC2
         run: |
+          set -e
+
           ssh -i ~/.ssh/ec2_key \
             "$EC2_USER@$EC2_HOST" \
             "DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'REMOTE'
@@ -126,6 +151,7 @@ jobs:
             sudo apt-get install -y docker.io docker-compose-v2
           fi
 
+          # Start Docker
           sudo systemctl enable --now docker
 
           # Check Docker Compose
@@ -134,33 +160,32 @@ jobs:
             sudo apt-get install -y docker-compose-v2
           fi
 
-          # Go to project directory
+          # Enter application directory
           cd "$DEPLOY_PATH"
 
-          # Validate Compose configuration
+          # Validate configuration
           sudo docker compose config --quiet
 
-          # Build application images
+          # Build images
           echo "Building Docker images..."
 
           sudo docker compose build
 
-          # Start application
-          echo "Starting containers..."
+          # Start containers
+          echo "Starting Docker containers..."
 
           sudo docker compose up -d --remove-orphans
 
-          # Show running containers
-          echo "Checking containers..."
-
+          # Display container status
           sudo docker compose ps
 
-          echo "Deployment completed successfully!"
+          echo "Application deployment completed!"
 
           REMOTE
 
-      # 8. Deployment success
+      # 8. Deployment complete
       - name: Deployment successful
         run: |
-          echo "Application deployed successfully on EC2!"
-          echo "Docker Compose deployment completed."
+          echo "Docker Compose deployment completed successfully!"
+          echo "EC2 deployment finished."
+
