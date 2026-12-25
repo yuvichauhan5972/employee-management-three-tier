@@ -1,0 +1,45 @@
+name: Build and deploy to EC2
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check compose configuration
+        run: docker compose -f compose.yaml config --quiet
+        env:
+          POSTGRES_PASSWORD: validation-only-password
+
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy on EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          APP_DIR: /home/ubuntu/employee-management-3tier
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        run: |
+          ssh -i ~/.ssh/ec2_key "$EC2_USER@$EC2_HOST" \
+            "mkdir -p '$APP_DIR'"
+          tar --exclude='.git' --exclude='.env' -czf - . | ssh -i ~/.ssh/ec2_key "$EC2_USER@$EC2_HOST" \
+            "tar -xzf - -C '$APP_DIR'"
+          ssh -i ~/.ssh/ec2_key "$EC2_USER@$EC2_HOST" \
+            "cd '$APP_DIR' && printf 'POSTGRES_DB=employees\\nPOSTGRES_USER=appuser\\nPOSTGRES_PASSWORD=%s\\n' '$POSTGRES_PASSWORD' > .env && docker compose up -d --build --remove-orphans"
