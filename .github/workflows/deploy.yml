@@ -1,5 +1,5 @@
 
-name: Deploy Node.js Full Stack Application to EC2
+name: Node.js Docker Compose EC2 Deployment
 
 on:
   push:
@@ -12,52 +12,51 @@ permissions:
 
 jobs:
   deploy:
-    name: Deploy Application on EC2
+    name: Deploy on AWS EC2
     runs-on: ubuntu-latest
 
     env:
       EC2_HOST: ${{ secrets.EC2_HOST }}
       EC2_USER: ${{ secrets.EC2_USER }}
-      EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
       DEPLOY_PATH: /home/ubuntu/node-fullstack-docker
 
     steps:
 
-      # Step 1: Checkout GitHub repository
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Step 2: Check Docker Compose configuration
+      # 2. Check Docker Compose file
       - name: Check compose configuration
         run: |
-          if [ -f docker-compose.yml ]; then
-            echo "Docker Compose file found"
-          elif [ -f compose.yaml ]; then
-            echo "Docker Compose file found"
-          elif [ -f compose.yml ]; then
-            echo "Docker Compose file found"
-          else
-            echo "ERROR: Docker Compose file not found in project root"
+          if [ ! -f docker-compose.yml ] && \
+             [ ! -f compose.yaml ] && \
+             [ ! -f compose.yml ]; then
+            echo "Docker Compose file not found!"
             exit 1
           fi
 
-      # Step 3: Configure SSH
+          echo "Compose file found"
+
+      # 3. Configure SSH
       - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
         run: |
           set -e
 
           mkdir -p ~/.ssh
 
-          HOST="$(printf '%s' "$EC2_HOST" | tr -d '\r\n' | xargs)"
-          USER="$(printf '%s' "$EC2_USER" | tr -d '\r\n' | xargs)"
+          HOST="$(echo "$EC2_HOST" | tr -d '\r\n' | xargs)"
+          USER="$(echo "$EC2_USER" | tr -d '\r\n' | xargs)"
 
           if [ -z "$HOST" ] || [ -z "$USER" ] || [ -z "$EC2_SSH_KEY" ]; then
-            echo "ERROR: EC2 GitHub Secrets are missing"
+            echo "Missing EC2 secrets"
             exit 1
           fi
 
           if ! [[ "$HOST" =~ ^[a-zA-Z0-9.-]+$ ]]; then
-            echo "ERROR: Invalid EC2_HOST. Enter only the public IP or hostname."
+            echo "Invalid EC2_HOST"
             exit 1
           fi
 
@@ -66,27 +65,21 @@ jobs:
 
           ssh-keyscan -H "$HOST" >> ~/.ssh/known_hosts
 
-          echo "SSH configured successfully"
+          echo "SSH configured"
 
-      # Step 4: Test EC2 connection
+      # 4. Test EC2 connection
       - name: Test EC2 connection
         run: |
-          HOST="$(printf '%s' "$EC2_HOST" | tr -d '\r\n' | xargs)"
-          USER="$(printf '%s' "$EC2_USER" | tr -d '\r\n' | xargs)"
-
           ssh -i ~/.ssh/ec2_key \
             -o BatchMode=yes \
-            "$USER@$HOST" \
-            "echo 'EC2 SSH connection successful'"
+            "$EC2_USER@$EC2_HOST" \
+            "echo 'EC2 connection successful'"
 
-      # Step 5: Copy project to EC2
+      # 5. Copy application to EC2
       - name: Copy project to EC2
         run: |
-          HOST="$(printf '%s' "$EC2_HOST" | tr -d '\r\n' | xargs)"
-          USER="$(printf '%s' "$EC2_USER" | tr -d '\r\n' | xargs)"
-
           ssh -i ~/.ssh/ec2_key \
-            "$USER@$HOST" \
+            "$EC2_USER@$EC2_HOST" \
             "mkdir -p '$DEPLOY_PATH'"
 
           rsync -avz --delete \
@@ -94,51 +87,71 @@ jobs:
             --exclude='node_modules' \
             --exclude='.env' \
             --exclude='venv' \
-            -e "ssh -i ~/.ssh/ec2_key -o StrictHostKeyChecking=yes" \
-            ./ "$USER@$HOST:$DEPLOY_PATH/"
+            -e "ssh -i ~/.ssh/ec2_key" \
+            ./ "$EC2_USER@$EC2_HOST:$DEPLOY_PATH/"
 
-      # Step 6: Install Docker if missing and deploy
+      # 6. Create database environment file
+      - name: Configure PostgreSQL password
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        run: |
+          set -e
+
+          if [ -z "$POSTGRES_PASSWORD" ]; then
+            echo "POSTGRES_PASSWORD secret is missing"
+            exit 1
+          fi
+
+          printf 'POSTGRES_PASSWORD=%s\n' "$POSTGRES_PASSWORD" |
+            ssh -i ~/.ssh/ec2_key \
+            "$EC2_USER@$EC2_HOST" \
+            "umask 077; cat > '$DEPLOY_PATH/.env'"
+
+          echo "Database environment configured"
+
+      # 7. Build and deploy Docker Compose
       - name: Deploy on EC2
         run: |
-          HOST="$(printf '%s' "$EC2_HOST" | tr -d '\r\n' | xargs)"
-          USER="$(printf '%s' "$EC2_USER" | tr -d '\r\n' | xargs)"
-
           ssh -i ~/.ssh/ec2_key \
-            "$USER@$HOST" \
+            "$EC2_USER@$EC2_HOST" \
             "DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'REMOTE'
 
           set -e
 
           echo "Starting deployment..."
 
-          # Install Docker if not installed
+          # Install Docker if missing
           if ! command -v docker >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y docker.io docker-compose-v2
-            sudo systemctl enable --now docker
           fi
 
-          # Ensure Docker service is running
           sudo systemctl enable --now docker
 
-          # Install Docker Compose plugin if missing
-          if ! docker compose version >/dev/null 2>&1; then
+          # Check Docker Compose
+          if ! sudo docker compose version >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y docker-compose-v2
           fi
 
-          # Move into application directory
+          # Go to project directory
           cd "$DEPLOY_PATH"
 
+          # Validate Compose configuration
+          sudo docker compose config --quiet
+
+          # Build application images
           echo "Building Docker images..."
 
           sudo docker compose build
 
-          echo "Starting application..."
+          # Start application
+          echo "Starting containers..."
 
           sudo docker compose up -d --remove-orphans
 
-          echo "Checking running containers..."
+          # Show running containers
+          echo "Checking containers..."
 
           sudo docker compose ps
 
@@ -146,10 +159,8 @@ jobs:
 
           REMOTE
 
-      # Step 7: Deployment status
+      # 8. Deployment success
       - name: Deployment successful
         run: |
-          echo "================================"
-          echo "Application deployed on EC2!"
-          echo "Docker Compose deployment done."
-          echo "================================"
+          echo "Application deployed successfully on EC2!"
+          echo "Docker Compose deployment completed."
